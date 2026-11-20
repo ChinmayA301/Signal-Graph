@@ -1,6 +1,34 @@
+import logging
 from functools import lru_cache
+from typing import Optional
+from urllib.parse import urlsplit
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+logger = logging.getLogger(__name__)
+
+
+def normalize_origin(raw: str) -> Optional[str]:
+    """Reduce a configured origin to the exact form browsers send.
+
+    The browser's ``Origin`` header is always ``scheme://host[:port]`` — no
+    trailing slash, no path — and Starlette's CORS middleware compares it
+    byte-for-byte. A value pasted straight from the address bar
+    (``https://app.vercel.app/``) therefore never matches, the preflight is
+    rejected, and the browser reports only "Failed to fetch". Normalising here
+    makes that common paste work instead of failing silently.
+
+    Returns None for entries that cannot be an origin (empty, ``*``, or a bare
+    hostname with no scheme — guessing http vs https would be wrong half the
+    time).
+    """
+    value = raw.strip().strip("\"'").strip()
+    if not value or value == "*":
+        return None
+    parts = urlsplit(value)
+    if not parts.scheme or not parts.netloc:
+        return None
+    return f"{parts.scheme.lower()}://{parts.netloc.lower()}"
 
 
 class Settings(BaseSettings):
@@ -25,11 +53,22 @@ class Settings(BaseSettings):
 
     @property
     def cors_origins(self) -> list[str]:
-        origins = [o.strip() for o in self.cors_allow_origins.split(",") if o.strip()]
-        # allow_credentials=True makes "*" invalid per the CORS spec — browsers
-        # reject a wildcard origin on credentialed requests — so drop it rather
-        # than ship a config that silently fails in the browser.
-        return [o for o in origins if o != "*"] or ["http://localhost:3000"]
+        origins: list[str] = []
+        for raw in self.cors_allow_origins.split(","):
+            if not raw.strip():
+                continue
+            origin = normalize_origin(raw)
+            if origin is None:
+                # allow_credentials=True makes "*" invalid per the CORS spec —
+                # browsers reject a wildcard origin on credentialed requests —
+                # so it is dropped along with anything that is not an origin.
+                # Log it: a dropped entry otherwise shows up only as a
+                # browser-side "Failed to fetch" with no server-side trace.
+                logger.warning("Ignoring CORS origin %r: not scheme://host[:port]", raw.strip())
+                continue
+            if origin not in origins:
+                origins.append(origin)
+        return origins or ["http://localhost:3000"]
 
 
 @lru_cache
